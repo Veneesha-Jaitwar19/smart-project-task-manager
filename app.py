@@ -1,7 +1,22 @@
 
+import time
 import streamlit as st
 import pandas as pd
+import os
 from datetime import date
+from dotenv import load_dotenv
+from google import genai
+
+# ---------------- GEMINI CONFIGURATION ----------------
+
+load_dotenv()
+
+api_key = os.getenv("GEMINI_API_KEY")
+
+if api_key:
+    gemini_client = genai.Client(api_key=api_key)
+else:
+    gemini_client = None
 
 # ---------------- PAGE CONFIGURATION ----------------
 
@@ -22,9 +37,14 @@ if "tasks" not in st.session_state:
 if "team" not in st.session_state:
     st.session_state.team = []
 
+if "ai_recommendations" not in st.session_state:
+    st.session_state.ai_recommendations = {}
+
+
 # ---------------- HELPER FUNCTIONS ----------------
 
 def get_workload(member_name):
+
     return sum(
         task["Estimated Hours"]
         for task in st.session_state.tasks
@@ -33,7 +53,8 @@ def get_workload(member_name):
     )
 
 
-def get_recommendations(required_skill):
+def get_recommendations(required_skill, task_hours):
+
     eligible = []
 
     for member in st.session_state.team:
@@ -42,8 +63,9 @@ def get_recommendations(required_skill):
 
         if (
             required_skill in member["Skills"]
-            and workload < member["Capacity"]
+            and workload + task_hours <= member["Capacity"]
         ):
+
             eligible.append({
                 "Name": member["Name"],
                 "Workload": workload,
@@ -51,7 +73,6 @@ def get_recommendations(required_skill):
                 "Remaining": member["Capacity"] - workload
             })
 
-    # Prefer the person with the lowest workload-to-capacity ratio
     eligible.sort(
         key=lambda person: (
             person["Workload"] / person["Capacity"]
@@ -59,6 +80,130 @@ def get_recommendations(required_skill):
     )
 
     return eligible
+
+
+# ---------------- AI RECOMMENDATION ----------------
+
+def get_ai_recommendation(task, eligible_members):
+
+    if not gemini_client:
+        return "Gemini API key not found. Check your .env file."
+
+    team_details = []
+
+    for member in eligible_members:
+
+        team_details.append({
+            "Name": member["Name"],
+            "Skills": next(
+                person["Skills"]
+                for person in st.session_state.team
+                if person["Name"] == member["Name"]
+            ),
+            "Current Workload": member["Workload"],
+            "Available Capacity": member["Remaining"]
+        })
+
+    prompt = f"""
+    You are an AI project management assistant.
+
+    Analyse the following task:
+
+    Task: {task['Task Name']}
+    Project: {task['Project']}
+    Required Skill: {task['Required Skill']}
+    Priority: {task['Priority']}
+    Estimated Hours: {task['Estimated Hours']}
+
+    Eligible team members:
+    {team_details}
+
+    Recommend the most suitable team member.
+
+    Consider:
+    1. Relevant skills.
+    2. Current workload.
+    3. Available capacity.
+    4. Task priority.
+
+    You MUST recommend only someone from the eligible team members list.
+
+    Return your response in this format:
+
+    Recommended Member: [Exact Name]
+
+    Reason: [Brief explanation]
+    """
+
+    try:
+
+        for attempt in range(3):
+
+            try:
+
+                response = gemini_client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt
+                )
+
+                return response.text
+
+            except Exception as e:
+
+                if "503" in str(e) and attempt < 2:
+
+                    wait_time = 2 ** (attempt + 1)
+                    time.sleep(wait_time)
+
+                else:
+
+                    return f"AI recommendation failed: {str(e)}"
+
+    except Exception as e:
+
+        return f"AI recommendation failed: {str(e)}"
+
+
+# ---------------- PARSE AI RECOMMENDATION ----------------
+
+def parse_ai_recommendation(ai_text, eligible_members):
+
+    if (
+        not ai_text
+        or ai_text.startswith("AI recommendation failed")
+    ):
+        return None
+
+    recommended_name = None
+    reason = "No explanation provided."
+
+    for line in ai_text.splitlines():
+
+        if line.strip().lower().startswith("recommended member:"):
+
+            recommended_name = (
+                line.split(":", 1)[1].strip().strip("[]")
+            )
+
+        elif line.strip().lower().startswith("reason:"):
+
+            reason = line.split(":", 1)[1].strip()
+
+    if not recommended_name:
+        return None
+
+    # Validate AI recommendation against eligible members
+
+    for member in eligible_members:
+
+        if member["Name"].lower() == recommended_name.lower():
+
+            return {
+                "Name": member["Name"],
+                "Reason": reason
+            }
+
+    return None
 
 
 # ---------------- SIDEBAR ----------------
@@ -77,7 +222,11 @@ page = st.sidebar.radio(
 )
 
 st.title("Smart Project & Task Allocation Manager")
-st.caption("Plan projects. Manage teams. Allocate tasks intelligently.")
+
+st.caption(
+    "Plan projects. Manage teams. Allocate tasks intelligently."
+)
+
 
 # ---------------- DASHBOARD ----------------
 
@@ -114,10 +263,16 @@ if page == "Dashboard":
     if st.session_state.tasks:
 
         df = pd.DataFrame(st.session_state.tasks)
-        st.dataframe(df, use_container_width=True)
+
+        st.dataframe(
+            df,
+            use_container_width=True
+        )
 
     else:
+
         st.info("Create your first project and task to get started.")
+
 
 # ---------------- PROJECTS ----------------
 
@@ -128,7 +283,11 @@ elif page == "Projects":
     with st.form("project_form"):
 
         project_name = st.text_input("Project Name")
-        client = st.text_input("Client / Department")
+
+        department_client = st.text_input(
+            "Client / Department"
+        )
+
         description = st.text_area("Project Description")
 
         deadline = st.date_input(
@@ -143,27 +302,35 @@ elif page == "Projects":
             if project_name.strip():
 
                 st.session_state.projects.append({
+
                     "Project Name": project_name,
-                    "Client": client,
+                    "Client": department_client,
                     "Description": description,
                     "Deadline": deadline
+
                 })
 
                 st.success("Project created successfully!")
 
             else:
+
                 st.error("Please enter a project name.")
 
     st.divider()
+
     st.subheader("All Projects")
 
     if st.session_state.projects:
+
         st.dataframe(
             pd.DataFrame(st.session_state.projects),
             use_container_width=True
         )
+
     else:
+
         st.info("No projects created yet.")
+
 
 # ---------------- TASKS ----------------
 
@@ -227,6 +394,7 @@ elif page == "Tasks":
                 if task_name.strip():
 
                     st.session_state.tasks.append({
+
                         "Task Name": task_name,
                         "Project": selected_project,
                         "Required Skill": skill,
@@ -235,23 +403,30 @@ elif page == "Tasks":
                         "Estimated Hours": hours,
                         "Status": "Pending",
                         "Assigned To": "Unassigned"
+
                     })
 
                     st.success("Task added successfully!")
 
                 else:
+
                     st.error("Enter a task name.")
 
     st.divider()
+
     st.subheader("All Tasks")
 
     if st.session_state.tasks:
+
         st.dataframe(
             pd.DataFrame(st.session_state.tasks),
             use_container_width=True
         )
+
     else:
+
         st.info("No tasks available.")
+
 
 # ---------------- TEAM MANAGEMENT ----------------
 
@@ -289,23 +464,28 @@ elif page == "Team":
         if submitted:
 
             if not name.strip():
+
                 st.error("Enter a team member's name.")
 
             elif not skills:
+
                 st.error("Select at least one skill.")
 
             elif any(
                 member["Name"].lower() == name.strip().lower()
                 for member in st.session_state.team
             ):
+
                 st.error("This team member already exists.")
 
             else:
 
                 st.session_state.team.append({
+
                     "Name": name.strip(),
                     "Skills": skills,
                     "Capacity": capacity
+
                 })
 
                 st.success("Team member added successfully!")
@@ -323,13 +503,16 @@ elif page == "Team":
             workload = get_workload(member["Name"])
 
             team_data.append({
+
                 "Name": member["Name"],
                 "Skills": ", ".join(member["Skills"]),
                 "Capacity": member["Capacity"],
                 "Current Workload": workload,
                 "Available Hours": max(
-                    0, member["Capacity"] - workload
+                    0,
+                    member["Capacity"] - workload
                 )
+
             })
 
         st.dataframe(
@@ -338,7 +521,9 @@ elif page == "Team":
         )
 
     else:
+
         st.info("Add team members to see their workload.")
+
 
 # ---------------- SMART TASK ALLOCATION ----------------
 
@@ -357,8 +542,10 @@ elif page == "Task Allocation":
     else:
 
         unassigned_tasks = [
+
             task for task in st.session_state.tasks
             if task["Assigned To"] == "Unassigned"
+
         ]
 
         if not unassigned_tasks:
@@ -368,8 +555,10 @@ elif page == "Task Allocation":
         else:
 
             task_options = [
+
                 task["Task Name"] + " | " + task["Project"]
                 for task in unassigned_tasks
+
             ]
 
             selected_task_label = st.selectbox(
@@ -403,58 +592,155 @@ elif page == "Task Allocation":
             )
 
             recommendations = get_recommendations(
-                selected_task["Required Skill"]
+                selected_task["Required Skill"],
+                selected_task["Estimated Hours"]
+            )
+
+            # Unique key for selected task
+
+            task_key = str(
+                next(
+                    i for i, task in enumerate(st.session_state.tasks)
+                    if task is selected_task
+                )
             )
 
             st.divider()
 
-            st.subheader("Recommended Assignment")
+            # ---------------- AI RECOMMENDATION ----------------
 
             if recommendations:
 
-                recommended_member = recommendations[0]
+                if st.button(
+                    "Get AI Recommendation",
+                    key=f"ai_button_{task_key}"
+                ):
 
-                st.success(
-                    "Recommended: " + recommended_member["Name"]
-                )
+                    with st.spinner(
+                        "Gemini is analysing the task and team workload..."
+                    ):
 
-                st.write(
-                    "Current workload:",
-                    recommended_member["Workload"],
-                    "hours"
-                )
+                        ai_result = get_ai_recommendation(
+                            selected_task,
+                            recommendations
+                        )
 
-                st.write(
-                    "Available capacity:",
-                    recommended_member["Remaining"],
-                    "hours"
-                )
+                        st.session_state.ai_recommendations[
+                            task_key
+                        ] = ai_result
+
+                if task_key in st.session_state.ai_recommendations:
+
+                    st.subheader("Gemini AI Recommendation")
+
+                    st.info(
+                        st.session_state.ai_recommendations[task_key]
+                    )
+
+            st.divider()
+
+            # ---------------- MANAGER APPROVAL ----------------
+
+            st.subheader("Manager Review & Assignment")
+
+            if recommendations:
+
+                # Default to rule-based recommendation
+
+                default_member = recommendations[0]["Name"]
+
+                ai_data = None
+
+                if task_key in st.session_state.ai_recommendations:
+
+                    ai_data = parse_ai_recommendation(
+                        st.session_state.ai_recommendations[task_key],
+                        recommendations
+                    )
+
+                if ai_data:
+
+                    st.success(
+                        "AI Recommended Member: "
+                        + ai_data["Name"]
+                    )
+
+                    st.write(
+                        "**AI Reason:**",
+                        ai_data["Reason"]
+                    )
+
+                    default_member = ai_data["Name"]
+
+                elif task_key in st.session_state.ai_recommendations:
+
+                    st.warning(
+                        "AI recommendation could not be validated. "
+                        "Please review the available team members manually."
+                    )
 
                 member_names = [
+
                     person["Name"]
                     for person in recommendations
+
                 ]
 
                 selected_member = st.selectbox(
-                    "Choose team member",
+                    "Review and choose team member",
                     member_names,
-                    index=0
+                    index=member_names.index(default_member),
+                    key=f"member_selection_{task_key}"
                 )
 
-                if st.button("Confirm Assignment"):
+                st.info(
+                    "The task will only be assigned after your approval."
+                )
 
-                    for task in st.session_state.tasks:
+                if st.button(
+                    "Approve & Assign Task",
+                    key=f"approve_button_{task_key}"
+                ):
 
-                        if task is selected_task:
-                            task["Assigned To"] = selected_member
-                            break
+                    # Recheck eligibility before assignment
 
-                    st.success(
-                        "Task successfully assigned to "
-                        + selected_member
+                    current_recommendations = get_recommendations(
+                        selected_task["Required Skill"],
+                        selected_task["Estimated Hours"]
                     )
 
-                    st.rerun()
+                    currently_eligible = [
+                        person["Name"]
+                        for person in current_recommendations
+                    ]
+
+                    if selected_member not in currently_eligible:
+
+                        st.error(
+                            "This team member is no longer eligible. "
+                            "Please review the updated recommendations."
+                        )
+
+                    else:
+
+                        for task in st.session_state.tasks:
+
+                            if task is selected_task:
+
+                                task["Assigned To"] = selected_member
+                                break
+
+                        st.session_state.ai_recommendations.pop(
+                            task_key,
+                            None
+                        )
+
+                        st.success(
+                            "Task successfully assigned to "
+                            + selected_member
+                        )
+
+                        st.rerun()
 
             else:
 
@@ -465,11 +751,15 @@ elif page == "Task Allocation":
 
     st.divider()
 
+    # ---------------- ASSIGNMENT OVERVIEW ----------------
+
     st.subheader("Assignment Overview")
 
     assigned_tasks = [
+
         task for task in st.session_state.tasks
         if task["Assigned To"] != "Unassigned"
+
     ]
 
     if assigned_tasks:
@@ -480,4 +770,5 @@ elif page == "Task Allocation":
         )
 
     else:
+
         st.info("No tasks have been assigned yet.")
